@@ -1,0 +1,508 @@
+# Builds Venture for Windows with a mouse and keyboard desktop mode.
+# Source: https://github.com/Villagers654/Venture (GPL-3.0-or-later), pinned to one commit.
+# The finished build is under Actions > this run > Artifacts.
+name: Build Venture desktop play
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  VENTURE_DATA_DIR: D:\venture
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 350
+    steps:
+      - name: Git settings
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+        with:
+          repository: Villagers654/Venture
+          ref: 65a9411cdd817fcdf3268e2bfff0782b7dfc47c6
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Add desktop play
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/desktop-play.patch" <<'END_OF_PATCH'
+          diff --git a/src/runtime/xr/desktop_controls.h b/src/runtime/xr/desktop_controls.h
+          new file mode 100644
+          index 0000000..09b7c6c
+          --- /dev/null
+          +++ b/src/runtime/xr/desktop_controls.h
+          @@ -0,0 +1,138 @@
+          +// Window events to a DesktopInputState (xr/desktop_input.h). The mirror's window
+          +// process owns one while VENTURE_DESKTOP_INPUT is set. Event driven, so it can be
+          +// tested with synthetic events.
+          +//
+          +//   Click the window  capture the mouse      Esc          release it
+          +//   Mouse             look                   Alt + mouse  move the right hand
+          +//   Left button       right trigger          Right button right grip
+          +//   Q                 left trigger           E            left grip
+          +//   Ctrl + buttons, Alt + mouse and wheel    the same for the left hand
+          +//   Wheel             reach out or pull in
+          +//   W A S D           left stick             Arrows       right stick
+          +//   Space, R          A, B                   F, G         X, Y
+          +//   Tab               menu                   Shift, V     left, right stick click
+          +//   I J K L           walk the head itself   C            crouch (held)
+          +//   Home              recentre head and hands
+          +#pragma once
+          +#include "xr/desktop_input.h"
+          +#include <SDL3/SDL.h>
+          +#include <algorithm>
+          +#include <bitset>
+          +
+          +namespace venture::xr {
+          +class DesktopControls {
+          + public:
+          +  explicit DesktopControls(const std::string& path) { file_.open(path, true); }
+          +  bool ready() const { return file_.is_open(); }
+          +  bool captured() const { return captured_; }
+          +  const DesktopInputState& state() const { return state_; }
+          +
+          +  // `typing`: the system keyboard is open and keys are text, not controls.
+          +  void event(const SDL_Event& e, SDL_Window* window, bool typing) {
+          +    switch (e.type) {
+          +      case SDL_EVENT_MOUSE_BUTTON_DOWN:
+          +        if (!captured_) {
+          +          capture(window, true);
+          +          swallow_ = e.button.button;  // the click that captured is no trigger pull
+          +        } else if (e.button.button < 8) buttons_[e.button.button] = true;
+          +        break;
+          +      case SDL_EVENT_MOUSE_BUTTON_UP:
+          +        if (swallow_ == e.button.button) swallow_ = 0;
+          +        else if (e.button.button < 8) buttons_[e.button.button] = false;
+          +        break;
+          +      case SDL_EVENT_MOUSE_MOTION:
+          +        if (captured_) motion(e.motion.xrel, e.motion.yrel);
+          +        break;
+          +      case SDL_EVENT_MOUSE_WHEEL:
+          +        if (captured_) {
+          +          auto& reach = hand().reach;
+          +          reach = std::clamp(reach + e.wheel.y * 0.04f, 0.15f, 0.75f);
+          +        }
+          +        break;
+          +      case SDL_EVENT_KEY_DOWN:
+          +        if (e.key.scancode == SDL_SCANCODE_ESCAPE && captured_) {
+          +          capture(window, false);
+          +          break;
+          +        }
+          +        if (typing || !captured_) break;
+          +        if (e.key.scancode == SDL_SCANCODE_HOME && !e.key.repeat) state_ = {};
+          +        keys_[e.key.scancode] = true;
+          +        break;
+          +      case SDL_EVENT_KEY_UP: keys_[e.key.scancode] = false; break;
+          +      case SDL_EVENT_WINDOW_FOCUS_LOST: capture(window, false); break;
+          +      default: break;
+          +    }
+          +    if (typing) keys_.reset();
+          +  }
+          +
+          +  // Applies held keys and writes the state. `seconds` since the last step.
+          +  void step(float seconds) {
+          +    seconds = std::clamp(seconds, 0.0f, 0.05f);
+          +    const auto axis = [&](SDL_Scancode plus, SDL_Scancode minus) { return float(keys_[plus]) - float(keys_[minus]); };
+          +    auto& left = state_.hands[0];
+          +    auto& right = state_.hands[1];
+          +    unit(left, axis(SDL_SCANCODE_D, SDL_SCANCODE_A), axis(SDL_SCANCODE_W, SDL_SCANCODE_S));
+          +    unit(right, axis(SDL_SCANCODE_RIGHT, SDL_SCANCODE_LEFT), axis(SDL_SCANCODE_UP, SDL_SCANCODE_DOWN));
+          +    const bool other = control();
+          +    const bool trigger = buttons_[SDL_BUTTON_LEFT], grip = buttons_[SDL_BUTTON_RIGHT];
+          +    left.trigger = keys_[SDL_SCANCODE_Q] || (other && trigger);
+          +    left.squeeze = keys_[SDL_SCANCODE_E] || (other && grip);
+          +    right.trigger = !other && trigger;
+          +    right.squeeze = !other && grip;
+          +    right.primary = keys_[SDL_SCANCODE_SPACE];
+          +    right.secondary = keys_[SDL_SCANCODE_R];
+          +    left.primary = keys_[SDL_SCANCODE_F];
+          +    left.secondary = keys_[SDL_SCANCODE_G];
+          +    left.menu = keys_[SDL_SCANCODE_TAB];
+          +    left.stick_click = keys_[SDL_SCANCODE_LSHIFT];
+          +    right.stick_click = keys_[SDL_SCANCODE_V];
+          +    const float strafe = axis(SDL_SCANCODE_L, SDL_SCANCODE_J), ahead = axis(SDL_SCANCODE_I, SDL_SCANCODE_K);
+          +    const float c = std::cos(state_.yaw), s = std::sin(state_.yaw), pace = 1.2f * seconds;
+          +    state_.x += (strafe * c - ahead * s) * pace;
+          +    state_.z += (-strafe * s - ahead * c) * pace;
+          +    const float height = keys_[SDL_SCANCODE_C] ? 0.9f : 1.6f;
+          +    state_.y += (height - state_.y) * std::min(1.0f, seconds * 10.0f);
+          +    file_.write(state_);
+          +  }
+          +  // A released controller when the window goes away.
+          +  void finish() {
+          +    keys_.reset();
+          +    buttons_.reset();
+          +    step(0);
+          +  }
+          +
+          + private:
+          +  static constexpr float turn = 0.0022f;  // radians for one unit of mouse motion
+          +  bool control() const { return keys_[SDL_SCANCODE_LCTRL] || keys_[SDL_SCANCODE_RCTRL]; }
+          +  bool alt() const { return keys_[SDL_SCANCODE_LALT] || keys_[SDL_SCANCODE_RALT]; }
+          +  DesktopHand& hand() { return state_.hands[control() ? 0 : 1]; }
+          +  static void unit(DesktopHand& h, float x, float y) {
+          +    const float length = std::max(1.0f, std::sqrt(x * x + y * y));
+          +    h.stick_x = x / length;
+          +    h.stick_y = y / length;
+          +  }
+          +  void motion(float x, float y) {
+          +    if (alt()) {
+          +      hand().yaw = std::clamp(hand().yaw - x * turn, -1.4f, 1.4f);
+          +      hand().pitch = std::clamp(hand().pitch - y * turn, -1.4f, 1.4f);
+          +    } else {
+          +      state_.yaw = std::remainder(state_.yaw - x * turn, 6.2831853f);
+          +      state_.pitch = std::clamp(state_.pitch - y * turn, -1.5f, 1.5f);
+          +    }
+          +  }
+          +  void capture(SDL_Window* window, bool on) {
+          +    captured_ = on;
+          +    if (window) SDL_SetWindowRelativeMouseMode(window, on);
+          +    if (!on) {
+          +      keys_.reset();
+          +      buttons_.reset();
+          +    }
+          +  }
+          +  DesktopInputFile file_;
+          +  DesktopInputState state_;
+          +  std::bitset<SDL_SCANCODE_COUNT> keys_;
+          +  std::bitset<8> buttons_;
+          +  std::uint8_t swallow_ = 0;
+          +  bool captured_ = false;
+          +};
+          +}  // namespace venture::xr
+          diff --git a/src/runtime/xr/desktop_input.h b/src/runtime/xr/desktop_input.h
+          new file mode 100644
+          index 0000000..1024c7a
+          --- /dev/null
+          +++ b/src/runtime/xr/desktop_input.h
+          @@ -0,0 +1,86 @@
+          +// Desktop play: mouse and keyboard as a headset and two Touch controllers, for a
+          +// PC without a headset. The mirror's window process (xr/mirror_window.cpp) turns
+          +// window events into a DesktopInputState and writes it to the file named by
+          +// VENTURE_DESKTOP_INPUT; the bundled mock OpenXR runtime reads that file and
+          +// answers head, controller and button queries from it. Unset, nothing changes.
+          +//
+          +// One small record, rewritten in place. A reader that meets a half-written one
+          +// sees a wrong checksum and keeps the state it had.
+          +#pragma once
+          +#include <cmath>
+          +#include <cstdint>
+          +#include <cstdio>
+          +#include <cstring>
+          +#include <filesystem>
+          +#include <string>
+          +
+          +namespace venture::xr {
+          +struct DesktopHand {
+          +  float yaw = 0, pitch = 0;  // radians, relative to the head
+          +  float reach = 0.42f;       // metres from the shoulder
+          +  float trigger = 0, squeeze = 0;
+          +  float stick_x = 0, stick_y = 0;
+          +  std::uint32_t primary = 0, secondary = 0, menu = 0, stick_click = 0;
+          +};
+          +struct DesktopInputState {
+          +  float x = 0, y = 1.6f, z = 0;  // head in STAGE, metres
+          +  float yaw = 0, pitch = 0;      // radians; positive turns left and up
+          +  DesktopHand hands[2];          // left, right
+          +};
+          +struct DesktopInputRecord {
+          +  std::uint32_t magic = 0x31504456;  // "VDP1"
+          +  std::uint32_t checksum = 0;
+          +  DesktopInputState state;
+          +};
+          +inline std::uint32_t desktop_input_checksum(const DesktopInputState& state) {
+          +  unsigned char bytes[sizeof state];
+          +  std::memcpy(bytes, &state, sizeof state);
+          +  std::uint32_t hash = 2166136261u;
+          +  for (const auto b : bytes) hash = (hash ^ b) * 16777619u;
+          +  return hash;
+          +}
+          +class DesktopInputFile {
+          + public:
+          +  DesktopInputFile() = default;
+          +  DesktopInputFile(const DesktopInputFile&) = delete;
+          +  DesktopInputFile& operator=(const DesktopInputFile&) = delete;
+          +  ~DesktopInputFile() { close(); }
+          +  // `path` is UTF-8. The writer creates the file; a reader may start before it.
+          +  bool open(const std::string& path, bool write) {
+          +    close();
+          +    const std::filesystem::path name(std::u8string(path.begin(), path.end()));
+          +#ifdef _WIN32
+          +    file_ = _wfopen(name.c_str(), write ? L"wb" : L"rb");
+          +#else
+          +    file_ = std::fopen(name.c_str(), write ? "wb" : "rb");
+          +#endif
+          +    if (file_) std::setvbuf(file_, nullptr, _IONBF, 0);
+          +    return file_ != nullptr;
+          +  }
+          +  bool is_open() const { return file_ != nullptr; }
+          +  bool write(const DesktopInputState& state) {
+          +    DesktopInputRecord record;
+          +    record.state = state;
+          +    record.checksum = desktop_input_checksum(state);
+          +    return file_ && std::fseek(file_, 0, SEEK_SET) == 0 && std::fwrite(&record, sizeof record, 1, file_) == 1;
+          +  }
+          +  bool read(DesktopInputState& state) {
+          +    DesktopInputRecord record;
+          +    if (!file_ || std::fseek(file_, 0, SEEK_SET) != 0 || std::fread(&record, sizeof record, 1, file_) != 1) {
+          +      if (file_) std::clearerr(file_);
+          +      return false;
+          +    }
+          +    if (record.magic != DesktopInputRecord{}.magic || record.checksum != desktop_input_checksum(record.state))
+          +      return false;
+          +    state = record.state;
+          +    return true;
+          +  }
+          +  void close() {
+          +    if (file_) std::fclose(file_);
+          +    file_ = nullptr;
+          +  }
+          +
+          + private:
+          +  std::FILE* file_ = nullptr;
+          +};
+          +}  // namespace venture::xr
+          diff --git a/src/runtime/xr/mirror_window.cpp b/src/runtime/xr/mirror_window.cpp
+          index 98730e9..0e170d5 100644
+          --- a/src/runtime/xr/mirror_window.cpp
+          +++ b/src/runtime/xr/mirror_window.cpp
+          @@ -4,7 +4,9 @@
+           // this process imports and copies to the window. Programs that hook window
+           // presentation (overlays, capture tools) then present in this process only,
+           // never on the game's device or in the game's process.
+          +#include "common/environment.h"
+           #include "gfx/shared_image.h"
+          +#include "xr/desktop_controls.h"
+           #include "xr/mirror_process.h"
+           
+           #include <SDL3/SDL.h>
+          @@ -30,6 +32,7 @@
+           #include <thread>
+           #include <cstring>
+           #include <format>
+          +#include <memory>
+           #include <string>
+           #include <vector>
+           
+          @@ -92,6 +95,9 @@ class Window {
+             bool have_device_ = false;
+             bool hidden_ = false, resize_ = true, closed_ = false, typing_ = false;
+             bool reported_visible_ = true;
+          +  // Desktop play (xr/desktop_input.h): null unless VENTURE_DESKTOP_INPUT names a file.
+          +  std::unique_ptr<DesktopControls> controls_;
+          +  std::chrono::steady_clock::time_point stepped_ = std::chrono::steady_clock::now();
+           };
+           
+           bool Window::open(const MirrorConfig& config, const std::string& title) {
+          @@ -118,12 +124,22 @@ bool Window::open(const MirrorConfig& config, const std::string& title) {
+               log(true, std::format("Desktop mirror window failed: {}", SDL_GetError()));
+               return false;
+             }
+          +  if (const char* path = venture::environment::getenv("VENTURE_DESKTOP_INPUT"); path && *path) {
+          +    controls_ = std::make_unique<DesktopControls>(path);
+          +    if (!controls_->ready()) {
+          +      log(true, std::format("Desktop play unavailable: cannot write {}", path));
+          +      controls_.reset();
+          +    } else {
+          +      log(false, "Desktop play: click the window to capture the mouse, Esc releases it");
+          +      SDL_SetWindowTitle(window_, (title + " - click to play, Esc frees the mouse").c_str());
+          +    }
+          +  }
+           #ifndef _WIN32
+             // SDL has no libdecor here (cmake/Dependencies.cmake), so compositors
+             // without server-side decorations (GNOME) leave the window unframed. The
+             // mirror takes no pointer input: dragging it moves the window, its borders
+             // resize it, and the compositor's close shortcut closes it.
+          -  SDL_SetWindowHitTest(
+          +  if (!controls_) SDL_SetWindowHitTest(
+                 window_,
+                 [](SDL_Window* window, const SDL_Point* point, void*) {
+                   int w = 0, h = 0;
+          @@ -511,7 +527,9 @@ bool Window::show(const MirrorFrame& frame) {
+           
+           void Window::pump() {
+             SDL_Event event;
+          -  while (SDL_PollEvent(&event)) switch (event.type) {
+          +  while (SDL_PollEvent(&event)) {
+          +    if (controls_) controls_->event(event, window_, typing_);
+          +    switch (event.type) {
+                 case SDL_EVENT_WINDOW_CLOSE_REQUESTED: closed_ = true; channel_.send_text(MirrorMessageType::closed, {}); break;
+                 case SDL_EVENT_WINDOW_MINIMIZED:
+                 case SDL_EVENT_WINDOW_HIDDEN:
+          @@ -540,6 +558,12 @@ void Window::pump() {
+                   break;
+                 default: break;
+               }
+          +  }
+          +  if (controls_) {
+          +    const auto now = std::chrono::steady_clock::now();
+          +    controls_->step(std::chrono::duration<float>(now - stepped_).count());
+          +    stepped_ = now;
+          +  }
+             if (const bool visible = !hidden_; visible != reported_visible_) {
+               reported_visible_ = visible;
+               channel_.send(MirrorMessageType::visible, std::uint32_t(visible));
+          @@ -631,8 +655,9 @@ int Window::run() {
+               if (got < 0) break;  // the game's process let the mirror go or ended
+               // Window events and channel messages both wake this; the timeout only
+               // retries a swapchain the window was too small for.
+          -    if (got == 0) SDL_WaitEventTimeout(nullptr, 100);
+          +    if (got == 0) SDL_WaitEventTimeout(nullptr, controls_ ? 5 : 100);
+             }
+          +  if (controls_) controls_->finish();
+             return 0;
+           }
+           
+          diff --git a/tests/mock_openxr_runtime/desktop_play.h b/tests/mock_openxr_runtime/desktop_play.h
+          new file mode 100644
+          index 0000000..9092463
+          --- /dev/null
+          +++ b/tests/mock_openxr_runtime/desktop_play.h
+          @@ -0,0 +1,45 @@
+          +// A DesktopInputState (xr/desktop_input.h) as the mock's head and controllers.
+          +#pragma once
+          +#include "control.h"
+          +#include "xr/desktop_input.h"
+          +#include "xr/math.h"
+          +
+          +namespace mock {
+          +inline XrQuaternionf turned(float yaw, float pitch) {
+          +  return venture::xr::multiply({0, std::sin(yaw / 2), 0, std::cos(yaw / 2)},
+          +                               {std::sin(pitch / 2), 0, 0, std::cos(pitch / 2)});
+          +}
+          +inline void apply_desktop_input(const venture::xr::DesktopInputState& in, MockXrScript& out) {
+          +  using namespace venture::xr;
+          +  out.head = {turned(in.yaw, in.pitch), {in.x, in.y, in.z}};
+          +  out.trigger = 0;
+          +  out.hand_tracking_active = false;
+          +  for (int side = 0; side < 2; ++side) {
+          +    const auto& h = in.hands[side];
+          +    auto& c = side ? out.right : out.left;
+          +    const auto rotation = turned(h.yaw, h.pitch);
+          +    const XrVector3f shoulder{side ? 0.17f : -0.17f, -0.2f, 0};
+          +    const auto arm = rotate(rotation, {0, 0, -h.reach});
+          +    const XrVector3f at{shoulder.x + arm.x, shoulder.y + arm.y, shoulder.z + arm.z};
+          +    // Both controllers point at what the middle of the view (turned by the hand's
+          +    // own angles) shows three metres ahead.
+          +    const auto target = rotate(rotation, {0, 0, -3});
+          +    const XrVector3f d{target.x - at.x, target.y - at.y, target.z - at.z};
+          +    const auto aim = turned(std::atan2(-d.x, -d.z), std::atan2(d.y, std::hypot(d.x, d.z)));
+          +    c.aim = compose(out.head, {aim, at});
+          +    // Touch: the grip sits 4 cm behind and 3 cm below the aim pose, pitched up 60
+          +    // degrees (hle/vrapi/input.cpp).
+          +    c.grip = compose(c.aim, {{0.5f, 0, 0, 0.8660254f}, {0, -0.03f, 0.04f}});
+          +    c.active = true;
+          +    c.trigger = h.trigger;
+          +    c.squeeze = h.squeeze;
+          +    c.thumbstick = {h.stick_x, h.stick_y};
+          +    c.primary = c.primary_touch = h.primary;
+          +    c.secondary = c.secondary_touch = h.secondary;
+          +    c.menu = h.menu;
+          +    c.thumbstick_click = h.stick_click;
+          +    c.thumbstick_touch = h.stick_click || h.stick_x != 0 || h.stick_y != 0;
+          +    c.trigger_touch = h.trigger > 0;
+          +  }
+          +}
+          +}  // namespace mock
+          diff --git a/tests/mock_openxr_runtime/runtime.cpp b/tests/mock_openxr_runtime/runtime.cpp
+          index 8b4f111..d7498ef 100644
+          --- a/tests/mock_openxr_runtime/runtime.cpp
+          +++ b/tests/mock_openxr_runtime/runtime.cpp
+          @@ -12,6 +12,7 @@
+           #include "projection_selection.h"
+           #include "d3d11.h"
+           #include "input_timeline.h"
+          +#include "desktop_play.h"
+           #include "scene_signature.h"
+           #include "motion.h"
+           #include "xr/hands.h"
+          @@ -202,6 +203,21 @@ bool signatures_wanted() {
+             return gate_sampling.load(std::memory_order_relaxed) || watch_sampling.load(std::memory_order_relaxed);
+           }
+           mock::WatchRunner watch_runner;
+          +// VENTURE_DESKTOP_INPUT: live mouse and keyboard play (xr/desktop_input.h). The
+          +// window process may create the file after the session starts. Called with the
+          +// state lock held.
+          +bool desktop_play() {
+          +  const char* path = venture::environment::getenv("VENTURE_DESKTOP_INPUT");
+          +  return path && *path;
+          +}
+          +void poll_desktop_input() {
+          +  static venture::xr::DesktopInputFile file;
+          +  static venture::xr::DesktopInputState state;
+          +  if (!desktop_play()) return;
+          +  if (!file.is_open()) file.open(venture::environment::getenv("VENTURE_DESKTOP_INPUT"), false);
+          +  file.read(state);
+          +  mock::apply_desktop_input(state, script);
+          +}
+           XrTime watch_signature_ns = 0;
+           std::atomic<bool> gate_last_projection{false};
+           constexpr XrTime gate_sample_period_ns = 250'000'000;
+          @@ -1310,6 +1326,7 @@ XrResult m_xrCreateInstance(const XrInstanceCreateInfo *info, XrInstance *out) {
+                 timeline.advance(0, script);
+                 std::cerr << "[mock-xr] loaded input timeline " << input << '\n';
+               }
+          +    poll_desktop_input();
+             } catch (const std::exception& error) {
+               std::cerr << "[mock-xr] configuration failed: " << error.what() << '\n';
+               return XR_ERROR_INITIALIZATION_FAILED;
+          @@ -1971,6 +1988,10 @@ XrResult m_xrWaitFrame(XrSession, const XrFrameWaitInfo *, XrFrameState *out) {
+                 last_pace_sleep_ns = venture::xr::native_now_ns() - start;
+               }
+             }
+          +  if (desktop_play()) {
+          +    if (!lock.owns_lock()) lock.lock();
+          +    poll_desktop_input();  // the head as late as possible: right before the game draws
+          +  }
+             return XR_SUCCESS;
+           }
+           XrResult m_xrBeginFrame(XrSession, const XrFrameBeginInfo *) {
+          @@ -2681,6 +2702,10 @@ XrResult m_xrSyncActions(XrSession s, const XrActionsSyncInfo *info) {
+               if (was_pressing && !watch_runner.pressing()) std::cerr << "[mock-input] watch press done\n";
+               watch_sampling = watch_runner.sampling(timeline.watches(), route);
+             }
+          +  if (desktop_play()) {
+          +    std::lock_guard lock(mutex);
+          +    poll_desktop_input();
+          +  }
+             if (const auto* gate = timeline.holding()) {
+               std::lock_guard lock(mutex);
+               auto& g = gate_state;
+          END_OF_PATCH
+          git apply --verbose "$RUNNER_TEMP/desktop-play.patch"
+      - name: Get the build tools
+        run: python tools/bootstrap.py --jdk --angle
+      - name: Configure
+        run: .deps/cmake/bin/cmake --preset windows-release -DVENTURE_BUILD_TESTS=OFF
+      - name: Build
+        run: .deps/cmake/bin/cmake --build --preset windows-release --target all package-release
+      - name: Add the simulated headset and start script
+        shell: bash
+        run: |
+          out=dist/Venture-win64
+          test -f "$out/venture.exe"
+          dll=$(find build/windows-release/bin -maxdepth 1 -name '*venture_mock_openxr_runtime.dll' | head -1)
+          test -n "$dll"
+          cp "$dll" build/windows-release/bin/mock_openxr_runtime.json "$out/"
+          cat > "$out/play-without-headset.bat" <<'END_OF_SCRIPT'
+          @echo off
+          rem Starts Venture with mouse and keyboard as the headset.
+          cd /d "%~dp0"
+          set "VENTURE_XR_RUNTIME=mock"
+          set "VENTURE_MOCK_REALTIME=1"
+          set "VENTURE_DESKTOP_INPUT=%TEMP%\venture-desktop-input.bin"
+          set "XR_RUNTIME_JSON="
+          if exist "%VENTURE_DESKTOP_INPUT%" del "%VENTURE_DESKTOP_INPUT%"
+          start "" "%~dp0venture.exe"
+          END_OF_SCRIPT
+          sed -i 's/$/\r/' "$out/play-without-headset.bat"
+          cp "$RUNNER_TEMP/desktop-play.patch" "$out/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Venture-desktop-play-win64
+          path: dist/Venture-win64
+          if-no-files-found: error
